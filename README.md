@@ -22,12 +22,29 @@ cargo-relocate --root ~/code --dest /Volumes/tb4ssd/rust_targets --min-size 100M
 # Retarget symlinks pointing at an old/missing volume
 cargo-relocate --root ~/code --dest /Volumes/tb4ssd/rust_targets --fix-wrong-links
 
+# Skip a project you're actively working on (repeat for multiple)
+cargo-relocate --root ~/code --dest /Volumes/tb4ssd/rust_targets \
+    --exclude ~/code/myproject --exclude ~/code/scratch
+
 # Show every entry's status, including already-linked ones
 cargo-relocate --root ~/code --dest /Volumes/tb4ssd/rust_targets --verbose
 ```
 
 Flags: `--root` (scan from), `--dest` (mirror to), `--dry-run`, `--fix-wrong-links`,
-`--min-size {N|NK|NM|NG|NT}`, `--sort-by-size`, `--verbose`.
+`--min-size {N|NK|NM|NG|NT}`, `--sort-by-size`, `--verbose`,
+`--exclude PATH` (repeatable), `--build-fresh-secs SECS`.
+
+## Avoiding active builds
+
+Moving a `target/` while a build is running corrupts state. Two guards:
+
+- `--exclude PATH` — skip the given project and anything under it. Use it
+  for whatever you're actively hacking on. Repeatable.
+- Lockfile freshness — if any `target/**/.cargo-lock` was touched within
+  `--build-fresh-secs` (default 600s / 10min), the project is reported as
+  `build-busy` and skipped. Stale locks (older than the window) are
+  ignored, so a crashed build from yesterday doesn't block forever.
+  `--build-fresh-secs 0` disables the check.
 
 ## State machine
 

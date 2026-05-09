@@ -3,6 +3,7 @@ use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use clap::Parser;
 use walkdir::WalkDir;
@@ -38,6 +39,18 @@ struct Args {
     /// Verbose output (also lists already-correct entries)
     #[arg(short, long)]
     verbose: bool,
+
+    /// Skip a project (and any project under it). Repeat for multiple paths.
+    /// Use this for projects you're actively building — moving target/ mid-build
+    /// will confuse cargo.
+    #[arg(long, value_name = "PATH")]
+    exclude: Vec<PathBuf>,
+
+    /// Treat a Cargo build lock (target/**/.cargo-lock) as "in progress" if its
+    /// mtime is within this many seconds. Stale locks (older than this) are
+    /// ignored. Default 600s = 10min. Set 0 to disable the check.
+    #[arg(long, value_name = "SECS", default_value_t = 600)]
+    build_fresh_secs: u64,
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -88,6 +101,59 @@ fn dir_size_bytes(path: &Path) -> u64 {
         .and_then(|n| n.parse::<u64>().ok())
         .map(|kb| kb * 1024)
         .unwrap_or(0)
+}
+
+/// True if `path` is `excluded` or any descendant of it. All inputs must
+/// already be canonicalized so prefix comparison is meaningful.
+fn is_under_any(path: &Path, excluded: &[PathBuf]) -> bool {
+    excluded.iter().any(|e| path == e || path.starts_with(e))
+}
+
+/// Returns the freshest mtime (seconds-since-epoch) of any `.cargo-lock`
+/// found under `target/` if it's within `fresh_secs` of now. If nothing
+/// fresh is found (or `fresh_secs == 0`), returns None.
+///
+/// Stale locks (mtime older than the window) are ignored — they're left
+/// over from crashed builds and shouldn't permanently block relocation.
+fn fresh_build_lock(target: &Path, fresh_secs: u64) -> Option<(PathBuf, u64)> {
+    if fresh_secs == 0 {
+        return None;
+    }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+
+    let mut freshest: Option<(PathBuf, u64)> = None;
+    // Bounded depth — .cargo-lock lives at target/<profile>/.cargo-lock,
+    // no need to scan the whole build tree.
+    for entry in WalkDir::new(target)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_name() != ".cargo-lock" {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        let Ok(mtime_secs) = mtime
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+        else {
+            continue;
+        };
+        if now.saturating_sub(mtime_secs) > fresh_secs {
+            continue;
+        }
+        let age = now.saturating_sub(mtime_secs);
+        match &freshest {
+            Some((_, prev_age)) if *prev_age <= age => {}
+            _ => freshest = Some((entry.path().to_path_buf(), age)),
+        }
+    }
+    freshest
 }
 
 #[derive(Debug)]
@@ -294,6 +360,16 @@ fn main() -> io::Result<()> {
     fs::create_dir_all(&args.dest)?;
     let dest_root = args.dest.canonicalize()?;
 
+    // Canonicalize excludes once. Drop any that don't resolve (warn but
+    // continue — a typo'd --exclude shouldn't be silently ignored).
+    let mut excludes: Vec<PathBuf> = Vec::new();
+    for ex in &args.exclude {
+        match ex.canonicalize() {
+            Ok(p) => excludes.push(p),
+            Err(e) => eprintln!("warn: --exclude {}: {}", ex.display(), e),
+        }
+    }
+
     println!("scan: {}", root.display());
     println!("dest: {}", dest_root.display());
     if args.dry_run {
@@ -301,6 +377,12 @@ fn main() -> io::Result<()> {
     }
     if args.min_size > 0 {
         println!("min-size: {}", human_size(args.min_size));
+    }
+    if !excludes.is_empty() {
+        println!("excluded:");
+        for e in &excludes {
+            println!("  - {}", e.display());
+        }
     }
     println!();
 
@@ -321,6 +403,28 @@ fn main() -> io::Result<()> {
             }
         };
         let dest = dest_root.join(rel).join("target");
+
+        if is_under_any(&project, &excludes) {
+            if args.verbose {
+                println!("excluded    {}", target.display());
+            }
+            continue;
+        }
+
+        // If a build looks active (fresh .cargo-lock), don't touch this target/.
+        // Only meaningful when target/ is a real dir — symlinks have no lockfiles
+        // to scan anyway, and a build through the symlink locks the dest side.
+        if target.is_dir() && !target.is_symlink() {
+            if let Some((lock, age)) = fresh_build_lock(&target, args.build_fresh_secs) {
+                println!(
+                    "build-busy  {} (lock {} touched {}s ago; --build-fresh-secs=0 to override)",
+                    target.display(),
+                    lock.display(),
+                    age
+                );
+                continue;
+            }
+        }
 
         let size = if target.is_dir() && !target.is_symlink() {
             dir_size_bytes(&target)
