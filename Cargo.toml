@@ -1,0 +1,17 @@
+[package]
+name = "cargo-relocate"
+version = "0.1.0"
+edition = "2021"
+description = "Idempotently relocate Cargo target/ directories to external storage via symlinks"
+
+[[bin]]
+name = "cargo-relocate"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+walkdir = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
